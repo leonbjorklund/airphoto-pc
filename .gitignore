@@ -1,0 +1,16 @@
+/build/
+/dist/
+/target/
+/vendor/
+/app/gen/
+/ui/dist/
+/ui/node_modules/
+
+/.dev/
+/.qa/
+/.agents/
+/.claude/
+/AGENTS.md
+/design/
+/ui/preview/
+.playwright-cli/

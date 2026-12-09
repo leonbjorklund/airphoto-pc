@@ -1,0 +1,149 @@
+@import './tokens.css';
+
+@font-face {
+  font-family: "Inter";
+  src: url("./fonts/inter-variable.woff2") format("woff2");
+  font-weight: 400 600;
+}
+
+@layer reset {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    scrollbar-width: thin;
+  }
+
+  :root {
+    font-family: var(--font-family);
+    color: var(--color-text-primary);
+    background-color: var(--color-bg-page);
+  }
+
+  body {
+    font-size: var(--font-size-14);
+    line-height: 1.5;
+    user-select: none;
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    background: none;
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent-solid);
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :not(.spinner),
+  *::before,
+  *::after {
+    animation-duration: 0s !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0s !important;
+  }
+}
+
+#app {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100dvh;
+  container-type: inline-size;
+}
+
+.switch {
+  appearance: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  flex-shrink: 0;
+  border: var(--space-2) solid transparent;
+  border-radius: var(--size-choice);
+  cursor: pointer;
+
+  &::before {
+    content: "";
+    border-radius: inherit;
+  }
+
+  /* Border widths snap to whole device pixels, so the thumb stays round at every zoom. */
+  &::after {
+    content: "";
+    border-block-start: calc(var(--size-choice) - var(--space-2)) solid transparent;
+    border-inline-start: calc(var(--size-choice) - var(--space-2)) solid transparent;
+  }
+
+  &:checked::before {
+    translate: 100%;
+  }
+
+  /* Chromium flickers after background-color transitions. https://crbug.com/575916161 */
+  @media (forced-colors: none) {
+    color: var(--color-border-input);
+    transition: color;
+
+    &,
+    &::before {
+      background: currentColor;
+      transition-duration: var(--transition-duration-200);
+      transition-timing-function: var(--transition-timing-function-slide);
+    }
+
+    &::before {
+      color: light-dark(var(--color-text-on-accent), var(--color-text-primary));
+      transition-property: translate, color;
+    }
+
+    label:hover + &:not(:checked),
+    &:hover:not(:checked) {
+      color: var(--color-border-input-hover);
+      transition-timing-function: var(--transition-timing-function);
+    }
+
+    &:checked {
+      color: var(--color-accent-solid);
+
+      &::before {
+        color: var(--color-text-on-accent);
+      }
+    }
+  }
+
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+    padding: calc(var(--space-2) - 1px);
+    background: Canvas;
+
+    &::before {
+      background: CanvasText;
+    }
+
+    &:checked {
+      border-color: Highlight;
+      background: Highlight;
+
+      &::before {
+        background: HighlightText;
+      }
+    }
+  }
+}
+
+@keyframes spin {
+  to {
+    rotate: 1turn;
+  }
+}

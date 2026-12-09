@@ -1,0 +1,62 @@
+:root {
+  color-scheme: light dark;
+
+  --space-2: 0.125rem;
+  --space-4: 0.25rem;
+  --space-6: 0.375rem;
+  --space-8: 0.5rem;
+  --space-12: 0.75rem;
+  --space-14: 0.875rem;
+  --space-16: 1rem;
+  --space-20: 1.25rem;
+  --space-24: 1.5rem;
+  --space-28: 1.75rem;
+  --space-48: 3rem;
+
+  --font-size-12: 0.75rem;
+  --font-size-13: 0.8125rem;
+  --font-size-14: 0.875rem;
+  --font-size-16: 1rem;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+
+  --transition-duration-150: 150ms;
+  --transition-duration-200: 200ms;
+  --animation-duration-880: 880ms;
+  --interest-delay-150: 150ms;
+  --interest-delay-250: 250ms;
+
+  --radius: 0.625rem;
+  --size-choice: 1rem;
+  --scale-pressed: 0.97;
+  --scale-raised: 0.96;
+  --scale-swap: 0.4;
+  --blur-swap: 2px;
+  --transition-timing-function: ease-out;
+  --transition-timing-function-slide: ease;
+  --font-family: "Inter", "Segoe UI", sans-serif;
+
+  --color-bg-page: light-dark(oklch(100% 0 0), oklch(14.5% 0 0));
+  --color-bg-surface: light-dark(oklch(97.5% 0 0), oklch(20.5% 0 0));
+  --color-bg-control: light-dark(oklch(96.5% 0 0), oklch(27% 0 0));
+  --color-bg-control-hover: color-mix(in oklab, var(--color-bg-control), var(--color-text-primary) 8%);
+  --color-bg-overlay: oklch(0% 0 0 / 40%);
+
+  --color-text-primary: light-dark(oklch(14.5% 0 0), oklch(98.5% 0 0));
+  --color-text-secondary: light-dark(oklch(48% 0 0), oklch(72% 0 0));
+  --color-text-on-accent: light-dark(oklch(100% 0 0), oklch(14.5% 0 0));
+  --color-accent-solid: light-dark(oklch(20.5% 0 0), oklch(92% 0 0));
+
+  --color-border: light-dark(oklch(92% 0 0), oklch(100% 0 0 / 10%));
+  --color-border-input: light-dark(oklch(88% 0 0), oklch(34% 0 0));
+  --color-border-input-hover: light-dark(oklch(80% 0 0), oklch(42% 0 0));
+
+  --color-danger: oklch(59% 0.2 22);
+  --color-danger-hover: color-mix(in oklab, var(--color-danger) 90%, oklch(0% 0 0));
+  --color-text-on-danger: oklch(100% 0 0);
+  --color-bg-surface-hover: light-dark(oklch(94% 0 0), oklch(24.4% 0 0));
+  --color-text-on-photo: oklch(100% 0 0 / 80%);
+  --color-folder-on-photo: oklch(100% 0 0 / 96%);
+  --color-bg-photo-dim: light-dark(oklch(0% 0 0 / 40%), oklch(0% 0 0 / 50%));
+  --color-bg-photo-dim-hover: light-dark(oklch(0% 0 0 / 50%), oklch(0% 0 0 / 60%));
+}

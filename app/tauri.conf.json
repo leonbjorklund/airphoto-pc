@@ -1,0 +1,29 @@
+{
+  "productName": "AirPhoto PC",
+  "identifier": "com.leonbjorklund.airphoto-pc",
+  "build": { "devUrl": "http://localhost:5173", "frontendDist": "../ui/dist" },
+  "app": {
+    "windows": [
+      {
+        "create": false,
+        "title": "AirPhoto PC",
+        "decorations": false,
+        "width": 632,
+        "height": 394,
+        "minWidth": 360,
+        "minHeight": 260,
+        "maxWidth": 948,
+        "maxHeight": 591,
+        "maximizable": false,
+        "center": true,
+        "visible": false,
+        "scrollBarStyle": "fluentOverlay",
+        "generalAutofillEnabled": false,
+        "backgroundColor": "#ffffff"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src http://thumb.localhost; connect-src ipc: http://ipc.localhost"
+    }
+  }
+}

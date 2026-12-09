@@ -1,0 +1,391 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use idevice::pairing_file::PairingFile;
+use idevice::provider::IdeviceProvider;
+use idevice::usbmuxd::{UsbmuxdAddr, UsbmuxdDevice};
+use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
+
+use crate::device::{self, DeviceError, LABEL, Session, Usb, Via};
+use crate::discovery::{Address, Browse, Browser, Seen};
+use crate::log::Log;
+
+/// Longer than the first heartbeat timeout, so a missed first heartbeat counts as a failure.
+const SHORT_SESSION: Duration = Duration::from_secs(45);
+const FIRST_RETRY: Duration = Duration::from_secs(10);
+const RETRY: Duration = Duration::from_secs(30);
+/// Limit timed Wi-Fi retries after the first failure.
+const STREAK: Duration = Duration::from_secs(600);
+
+pub enum Found {
+    Session(Session, Option<Address>),
+    TrustLost,
+}
+
+pub struct Ended {
+    pub lasted: Duration,
+    pub sleepy: bool,
+}
+
+pub struct Connector {
+    pub found: mpsc::Receiver<Found>,
+    pub ended: mpsc::Sender<Ended>,
+    pub poke: mpsc::UnboundedSender<()>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Connector {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The engine must send `Ended` before the connector can deliver another session.
+pub fn spawn(
+    usb_addr: UsbmuxdAddr,
+    usb: watch::Receiver<Usb>,
+    udid: String,
+    pairing: PairingFile,
+    browser: Browser,
+    net: mpsc::UnboundedReceiver<()>,
+    log: Log,
+) -> Connector {
+    let (found_sender, found) = mpsc::channel(1);
+    let (ended, ended_receiver) = mpsc::channel(1);
+    let (poke, pokes) = mpsc::unbounded_channel();
+    let pacing = Pacing {
+        usb_addr,
+        udid,
+        pairing,
+        browser,
+        log,
+        browse: None,
+        instances: BTreeMap::new(),
+        attach: None,
+        attempts: JoinSet::new(),
+        session: None,
+    };
+    let task = tokio::spawn(pacing.run(found_sender, ended_receiver, pokes, usb, net));
+    Connector {
+        found,
+        ended,
+        poke,
+        task,
+    }
+}
+
+#[derive(Default)]
+struct Backoff {
+    next_try: Option<Instant>,
+    streak: Option<Instant>,
+    retry: Option<Instant>,
+}
+
+impl Backoff {
+    fn ready(&self, now: Instant) -> bool {
+        self.next_try.is_none_or(|next| next <= now)
+    }
+
+    fn fail(&mut self, now: Instant) {
+        let wait = if self.streak.is_none() {
+            FIRST_RETRY
+        } else {
+            RETRY
+        };
+        let streak = *self.streak.get_or_insert(now);
+        let next = now + wait;
+        self.next_try = Some(next);
+        self.retry = (next < streak + STREAK).then_some(next);
+    }
+}
+
+enum Route {
+    Usb(u32),
+    WiFi(String, Address),
+}
+
+/// Separate backoffs keep another device's failures from delaying the paired iPhone.
+#[derive(Default)]
+struct Instance {
+    backoff: Backoff,
+    trying: usize,
+    /// Keep a fresh advert during backoff. The iPhone may announce only once on waking.
+    waiting: Option<Vec<Address>>,
+}
+
+struct Attach {
+    device: UsbmuxdDevice,
+    backoff: Backoff,
+    trying: bool,
+}
+
+struct Pacing {
+    usb_addr: UsbmuxdAddr,
+    udid: String,
+    pairing: PairingFile,
+    browser: Browser,
+    log: Log,
+    browse: Option<(Browse, mpsc::UnboundedReceiver<Seen>)>,
+    instances: BTreeMap<String, Instance>,
+    attach: Option<Attach>,
+    attempts: JoinSet<(Route, Result<Session, DeviceError>)>,
+    session: Option<Route>,
+}
+
+impl Pacing {
+    async fn run(
+        mut self,
+        found: mpsc::Sender<Found>,
+        mut ended: mpsc::Receiver<Ended>,
+        mut pokes: mpsc::UnboundedReceiver<()>,
+        mut usb: watch::Receiver<Usb>,
+        mut net: mpsc::UnboundedReceiver<()>,
+    ) {
+        self.restart_browse();
+        usb.mark_changed();
+        loop {
+            let retry = self.next_retry();
+            tokio::select! {
+                Ok(()) = usb.changed() => {
+                    let device = usb.borrow_and_update().attached(&self.udid).cloned();
+                    self.update_usb(device);
+                    self.try_usb();
+                }
+                seen = next_seen(&mut self.browse) => self.seen(seen),
+                Some(()) = net.recv() => {
+                    while net.try_recv().is_ok() {}
+                    self.reset_wifi();
+                }
+                Some(()) = pokes.recv() => self.reset_wifi(),
+                Some(session) = ended.recv() => self.ended(session),
+                Some(Ok((route, result))) = self.attempts.join_next() => {
+                    if let Some(result) = self.attempted(route, result) {
+                        let trust_lost = matches!(result, Found::TrustLost);
+                        if found.send(result).await.is_err() || trust_lost {
+                            return;
+                        }
+                    }
+                }
+                () = tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => {
+                    self.retry();
+                }
+            }
+        }
+    }
+
+    fn restart_browse(&mut self) {
+        self.browse = None;
+        match (self.browser)(&self.pairing.host_id) {
+            Ok(browse) => self.browse = Some(browse),
+            Err(e) => self.log.event(&format!("error browse {e}")),
+        }
+    }
+
+    fn reset_wifi(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        for instance in self.instances.values_mut() {
+            instance.backoff = Backoff::default();
+        }
+        self.restart_browse();
+    }
+
+    fn seen(&mut self, seen: Option<Seen>) {
+        let Some(Seen {
+            instance,
+            addresses,
+            fresh,
+        }) = seen
+        else {
+            self.log.event("error browse stopped");
+            self.browse = None;
+            return;
+        };
+        self.log.event(&format!("advert {instance} fresh={fresh}"));
+        if !fresh || self.session.is_some() {
+            return;
+        }
+        let state = self.instances.entry(instance.clone()).or_default();
+        if state.trying > 0 || !state.backoff.ready(Instant::now()) {
+            state.waiting = Some(addresses);
+            return;
+        }
+        self.attempt_wifi(instance, addresses);
+    }
+
+    fn attempt_wifi(&mut self, instance: String, addresses: Vec<Address>) {
+        let trying = addresses.len();
+        for address in addresses {
+            self.log.event(&format!("attempt {}", address.0));
+            let provider = device::wifi_provider(address, &self.pairing);
+            self.spawn_attempt(Route::WiFi(instance.clone(), address), provider);
+        }
+        let state = self.instances.entry(instance).or_default();
+        state.trying = trying;
+        state.waiting = None;
+    }
+
+    fn spawn_attempt<P: IdeviceProvider + 'static>(&mut self, route: Route, provider: P) {
+        let via = match route {
+            Route::Usb(_) => Via::Usb,
+            Route::WiFi(..) => Via::WiFi,
+        };
+        let pairing = self.pairing.clone();
+        self.attempts.spawn(async move {
+            let result = device::open_session(provider, &pairing, via).await;
+            (route, result)
+        });
+    }
+
+    fn update_usb(&mut self, ours: Option<UsbmuxdDevice>) {
+        if self.attach.as_ref().map(|a| a.device.device_id) != ours.as_ref().map(|d| d.device_id) {
+            // The user can unplug after pairing, before a USB session opens.
+            if ours.is_none() {
+                self.reset_wifi();
+            }
+            self.attach = ours.map(|device| Attach {
+                device,
+                backoff: Backoff::default(),
+                trying: false,
+            });
+        }
+    }
+
+    fn try_usb(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        let Some(attach) = &mut self.attach else {
+            return;
+        };
+        if attach.trying || !attach.backoff.ready(Instant::now()) {
+            return;
+        }
+        attach.trying = true;
+        let id = attach.device.device_id;
+        let provider = attach.device.to_provider(self.usb_addr.clone(), LABEL);
+        self.log.event("attempt usb");
+        self.spawn_attempt(Route::Usb(id), provider);
+    }
+
+    fn next_retry(&self) -> Option<Instant> {
+        if self.session.is_some() {
+            return None;
+        }
+        let usb = self.attach.as_ref().filter(|a| !a.trying);
+        self.instances
+            .values()
+            .filter_map(|instance| {
+                if instance.waiting.is_some() && instance.trying == 0 {
+                    Some(instance.backoff.next_try.unwrap_or_else(Instant::now))
+                } else {
+                    instance.backoff.retry
+                }
+            })
+            .chain(usb.and_then(|attach| attach.backoff.next_try))
+            .min()
+    }
+
+    fn retry(&mut self) {
+        let now = Instant::now();
+        let mut due = false;
+        let mut waiting = Vec::new();
+        for (name, instance) in &mut self.instances {
+            let ready = instance.trying == 0 && instance.backoff.ready(now);
+            if let Some(addresses) = instance.waiting.take_if(|_| ready) {
+                instance.backoff.retry = None;
+                waiting.push((name.clone(), addresses));
+            } else if instance.backoff.retry.is_some_and(|at| at <= now) {
+                instance.backoff.retry = None;
+                due = true;
+            }
+        }
+        if due {
+            self.restart_browse();
+        }
+        for (name, addresses) in waiting {
+            self.attempt_wifi(name, addresses);
+        }
+        self.try_usb();
+    }
+
+    fn attempted(&mut self, route: Route, result: Result<Session, DeviceError>) -> Option<Found> {
+        let now = Instant::now();
+        let error = match result {
+            Ok(session) => {
+                self.attempts = JoinSet::new();
+                for instance in self.instances.values_mut() {
+                    instance.trying = 0;
+                    instance.waiting = None;
+                }
+                if let Some(attach) = &mut self.attach {
+                    attach.trying = false;
+                }
+                let wifi = match &route {
+                    Route::Usb(_) => None,
+                    Route::WiFi(_, address) => Some(*address),
+                };
+                self.session = Some(route);
+                return Some(Found::Session(session, wifi));
+            }
+            Err(error) => error,
+        };
+        match route {
+            Route::Usb(_) if matches!(error, DeviceError::TrustLost) => {
+                return Some(Found::TrustLost);
+            }
+            Route::Usb(id) => {
+                self.log.event(&format!("attempt failed usb {error:?}"));
+                if let Some(attach) = self.attach.as_mut().filter(|a| a.device.device_id == id) {
+                    attach.trying = false;
+                    attach.backoff.fail(now);
+                }
+            }
+            Route::WiFi(name, address) => {
+                self.log
+                    .event(&format!("attempt failed {} {error:?}", address.0));
+                let instance = self.instances.entry(name).or_default();
+                instance.trying = instance.trying.saturating_sub(1);
+                if instance.trying == 0 {
+                    instance.backoff.fail(now);
+                }
+            }
+        }
+        None
+    }
+
+    fn ended(&mut self, Ended { lasted, sleepy }: Ended) {
+        let Some(route) = self.session.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let long = lasted >= SHORT_SESSION && !sleepy;
+        match route {
+            Route::WiFi(name, ..) if !long => {
+                self.instances.entry(name).or_default().backoff.fail(now);
+            }
+            Route::Usb(id) => {
+                if let Some(attach) = self.attach.as_mut().filter(|a| a.device.device_id == id) {
+                    if long {
+                        attach.backoff = Backoff::default();
+                    } else {
+                        attach.backoff.fail(now);
+                    }
+                }
+                self.reset_wifi();
+            }
+            Route::WiFi(..) => self.reset_wifi(),
+        }
+        self.try_usb();
+    }
+}
+
+async fn next_seen(browse: &mut Option<(Browse, mpsc::UnboundedReceiver<Seen>)>) -> Option<Seen> {
+    match browse {
+        Some((_, seen)) => seen.recv().await,
+        None => std::future::pending().await,
+    }
+}

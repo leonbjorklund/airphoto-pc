@@ -1,0 +1,171 @@
+--- a/src/sni.rs
++++ b/src/sni.rs
+@@ -1,11 +1,3 @@
+-// Jackson Coxson
+-// https://gist.github.com/doroved/2c92ddd5e33f257f901c763b728d1b61
+-//
+-// Why:
+-// https://github.com/rustls/rustls/issues/578
+-// We aren't in control of the certs served.
+-// Assuming that there's no use for unchecked certs is naive.
+-
+ use rustls::{
+     ClientConfig, DigitallySignedStruct,
+     client::{
+@@ -19,44 +11,42 @@
+ use crate::{IdeviceError, pairing_file::PairingFile};
+ 
+ #[derive(Debug)]
+-pub struct NoServerNameVerification {
++struct PairedDeviceVerifier {
+     inner: Arc<WebPkiServerVerifier>,
++    device: CertificateDer<'static>,
+ }
+ 
+-impl NoServerNameVerification {
+-    pub fn new(inner: Arc<WebPkiServerVerifier>) -> Self {
+-        Self { inner }
+-    }
+-}
+-
+-impl ServerCertVerifier for NoServerNameVerification {
++impl ServerCertVerifier for PairedDeviceVerifier {
+     fn verify_server_cert(
+         &self,
+-        _end_entity: &CertificateDer<'_>,
++        end_entity: &CertificateDer<'_>,
+         _intermediates: &[CertificateDer<'_>],
+         _server_name: &ServerName<'_>,
+         _ocsp: &[u8],
+         _now: UnixTime,
+     ) -> Result<ServerCertVerified, rustls::Error> {
++        if end_entity != &self.device {
++            return Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure));
++        }
+         Ok(ServerCertVerified::assertion())
+     }
+ 
+     fn verify_tls12_signature(
+         &self,
+-        _message: &[u8],
+-        _cert: &CertificateDer<'_>,
+-        _dss: &DigitallySignedStruct,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
+     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+-        Ok(HandshakeSignatureValid::assertion())
++        self.inner.verify_tls12_signature(message, cert, dss)
+     }
+ 
+     fn verify_tls13_signature(
+         &self,
+-        _message: &[u8],
+-        _cert: &CertificateDer<'_>,
+-        _dss: &DigitallySignedStruct,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
+     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+-        Ok(HandshakeSignatureValid::assertion())
++        self.inner.verify_tls13_signature(message, cert, dss)
+     }
+ 
+     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+@@ -71,11 +61,10 @@
+ 
+     let mut config = ClientConfig::builder()
+         .with_root_certificates(root_store.clone())
+-        .with_client_auth_cert(vec![pairing_file.host_certificate.clone()], private_key)
+-        .unwrap();
++        .with_client_auth_cert(vec![pairing_file.host_certificate.clone()], private_key)?;
+ 
+     let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(root_store)).build()?;
+-    let verifier = Arc::new(NoServerNameVerification::new(inner));
++    let verifier = Arc::new(PairedDeviceVerifier { inner, device: pairing_file.device_certificate.clone() });
+     config.dangerous().set_certificate_verifier(verifier);
+ 
+     Ok(config)
+--- a/src/services/lockdown.rs
++++ b/src/services/lockdown.rs
+@@ -424,13 +424,17 @@
+         let host_id = host_id.into();
+         let system_buid = system_buid.into();
+ 
+-        let (req, mut pair_record, private_key) = self
+-            .build_pair_request(&host_id, &system_buid, host_name)
+-            .await?;
++        // Bound one peer exchange, not the time allowed to approve Trust.
++        let deadline = std::time::Duration::from_secs(15);
++        let (req, mut pair_record, private_key) = crate::time::timeout(
++            deadline, self.build_pair_request(&host_id, &system_buid, host_name),
++        ).await.map_err(|_| IdeviceError::Timeout)??;
+ 
+         loop {
+-            self.idevice.send_plist(req.clone()).await?;
+-            match self.idevice.read_plist().await {
++            crate::time::timeout(deadline, self.idevice.send_plist(req.clone()))
++                .await.map_err(|_| IdeviceError::Timeout)??;
++            match crate::time::timeout(deadline, self.idevice.read_plist())
++                .await.map_err(|_| IdeviceError::Timeout)? {
+                 Ok(escrow) => {
+                     pair_record.insert(
+                         "HostPrivateKey".into(),
+@@ -503,11 +507,14 @@
+             "SystemBUID": system_buid,
+         });
+ 
++        // The local pair record retains private keys. The phone receives only public material.
++        let mut public_record = pair_record.clone();
++        public_record.remove("RootPrivateKey");
+         let req = crate::plist!({
+             "Label": self.idevice.label.clone(),
+             "Request": "Pair",
+             "HostName":? host_name,
+-            "PairRecord": pair_record.clone(),
++            "PairRecord": public_record,
+             "ProtocolVersion": "2",
+             "PairingOptions": {
+                 "ExtendedPairingErrors": true
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -54,7 +54,9 @@
+ pub use xpc::RemoteXpcClient;
+ 
+ use plist_macro::{plist, pretty_print_dictionary, pretty_print_plist};
+-use provider::{IdeviceProvider, RsdProvider};
++use provider::IdeviceProvider;
++#[cfg(feature = "rsd")]
++use provider::RsdProvider;
+ #[cfg(feature = "rustls")]
+ use rustls::{crypto::CryptoProvider, pki_types::ServerName};
+ use std::io::{self, BufWriter};
+@@ -592,6 +594,11 @@
+             let mut buf = [0u8; 4];
+             socket.read_exact(&mut buf).await?;
+             let len = u32::from_be_bytes(buf);
++            // This application uses control plists only for pairing and opening services.
++            // Original photo/video bytes travel on a separate AFC stream.
++            if len > 1024 * 1024 {
++                return Err(IdeviceError::UnexpectedResponse("control response exceeds 1 MiB".into()));
++            }
+             let mut buf = vec![0; len as usize];
+             socket.read_exact(&mut buf).await?;
+             let res: plist::Value = plist::from_bytes(&buf)?;
+--- a/src/services/afc/inner_file.rs
++++ b/src/services/afc/inner_file.rs
+@@ -317,11 +317,13 @@
+     async fn close_inner(mut self: Pin<&mut Self>) -> Result<(), IdeviceError> {
+         let header_payload = self.fd.to_le_bytes().to_vec();
+ 
++        // A broken connection may fail or cancel the request. The session then
++        // reclaims the descriptor. Its owner still explicitly attempted to close it.
++        unsafe { self.as_mut().get_unchecked_mut().dropped = true }
+         self.as_mut()
+             .send_packet(AfcOpcode::FileClose, header_payload, Vec::new())
+             .await?;
+ 
+-        unsafe { Pin::into_inner_unchecked(self).dropped = true }
+         Ok(())
+     }
+ }
