@@ -82,8 +82,12 @@ $output = Join-Path $dist "AirPhotoPC-$version-x64.exe"
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the installer.' }
 Set-ReleaseSignature $output
 if ($SigningThumbprint) {
-    $signer = (Get-AuthenticodeSignature -LiteralPath $output).SignerCertificate.Thumbprint
-    [IO.File]::WriteAllText((Join-Path $dist "version-$signer.txt"), $version)
+    [IO.File]::WriteAllText((Join-Path $dist 'version.txt'), $version)
+    # Version 1.0.1 and earlier read a file named after the certificate that signed them.
+    $legacy = 'D016A540857A44205803D3D29EB92B607A408523'
+    if ((Get-AuthenticodeSignature -LiteralPath $output).SignerCertificate.Thumbprint -eq $legacy) {
+        [IO.File]::WriteAllText((Join-Path $dist "version-$legacy.txt"), $version)
+    }
 }
 # The website links to releases/latest/download/AirPhotoPC-x64.exe.
 Copy-Item -LiteralPath $output -Destination (Join-Path $dist 'AirPhotoPC-x64.exe') -Force

@@ -8,8 +8,18 @@ try {
     if ($publisher.Status -ne 'Valid') { throw 'Invalid installed app signature.' }
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $thumbprint = $publisher.SignerCertificate.Thumbprint
-    $pointer = "$releases/latest/download/version-$thumbprint.txt"
+    # A renewed certificate keeps the subject and root but gets a new thumbprint.
+    function Get-Root($certificate) {
+        $chain = [Security.Cryptography.X509Certificates.X509Chain]::new()
+        $chain.ChainPolicy.RevocationMode = 'NoCheck'
+        # The installed app's certificate may have expired; its signature stays valid through the timestamp.
+        $chain.ChainPolicy.VerificationFlags = 'IgnoreNotTimeValid'
+        if (!$chain.Build($certificate)) { throw 'Untrusted signer chain.' }
+        $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Thumbprint
+    }
+    $subject = $publisher.SignerCertificate.Subject
+    $root = Get-Root $publisher.SignerCertificate
+    $pointer = "$releases/latest/download/version.txt"
     $latest = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 30 -Uri $pointer).Content
     # GitHub can serve text assets as application/octet-stream.
     if ($latest -is [byte[]]) { $latest = [Text.Encoding]::ASCII.GetString($latest) }
@@ -24,7 +34,8 @@ try {
     $lock = [IO.File]::OpenRead($package)
     $signature = Get-AuthenticodeSignature -LiteralPath $package
     if ($signature.Status -ne 'Valid' -or
-        $signature.SignerCertificate.Thumbprint -ne $thumbprint) {
+        $signature.SignerCertificate.Subject -cne $subject -or
+        (Get-Root $signature.SignerCertificate) -ne $root) {
         throw 'Invalid update signature.'
     }
     if ((Get-Item -LiteralPath $package).VersionInfo.ProductVersion -cne $latest) { throw 'Unexpected update version.' }
