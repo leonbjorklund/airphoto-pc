@@ -18,8 +18,11 @@ use std::sync::Arc;
 use idevice::usbmuxd::UsbmuxdAddr;
 use tauri::{Manager, RunEvent};
 use tokio::sync::mpsc;
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 
 fn main() {
+    // Keep the MTA alive so Windows never unloads the WinRT factories the windows crate caches.
+    let _ = unsafe { CoIncrementMTAUsage() };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

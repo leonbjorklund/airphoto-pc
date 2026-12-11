@@ -35,6 +35,8 @@ pub fn check(log: &Log) {
             .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
             .arg(include_str!("update.ps1"))
             .env("AIRPHOTO_APP", app)
+            // A PowerShell 7 module path makes Windows PowerShell load modules it cannot run.
+            .env_remove("PSModulePath")
             .creation_flags(CREATE_NO_WINDOW.0)
             .output();
         match result {
