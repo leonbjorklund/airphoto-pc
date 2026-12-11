@@ -85,4 +85,6 @@ if ($SigningThumbprint) {
     $signer = (Get-AuthenticodeSignature -LiteralPath $output).SignerCertificate.Thumbprint
     [IO.File]::WriteAllText((Join-Path $dist "version-$signer.txt"), $version)
 }
+# The website links to releases/latest/download/AirPhotoPC-x64.exe.
+Copy-Item -LiteralPath $output -Destination (Join-Path $dist 'AirPhotoPC-x64.exe') -Force
 Write-Host $output
