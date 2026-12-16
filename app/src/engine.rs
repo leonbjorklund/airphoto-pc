@@ -26,8 +26,10 @@ static NATIVE_HEIC: LazyLock<bool> =
 
 /// iOS sends no unlock event before a session opens.
 const LOCKED_RETRY: Duration = Duration::from_secs(2);
-/// Polling every second on Wi-Fi nearly doubled traffic without showing new photos sooner.
-const CHECK_EVERY: Duration = Duration::from_secs(2);
+/// Most checks ask only about DCIM and the two folders that changed last.
+const CHECK_EVERY: Duration = Duration::from_millis(500);
+/// Retry pending photos less often because each retry checks every camera folder.
+const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// Setup retries replacing the executable for three seconds after `--exit` returns.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
 /// Photos taken longer ago sync without a notification.
@@ -587,7 +589,7 @@ impl Engine {
                     Ok(again) => scan = again.then_some("command"),
                     Err(()) => break 'session "afc error",
                 }
-                next_check = tokio::time::Instant::now() + CHECK_EVERY;
+                next_check = self.next_check();
                 if let Some(Ok(reason)) = session.heartbeat.try_join_next() {
                     break 'session reason;
                 }
@@ -603,7 +605,7 @@ impl Engine {
                             break "afc error";
                         }
                     }
-                    next_check = tokio::time::Instant::now() + CHECK_EVERY;
+                    next_check = self.next_check();
                 }
                 Ok(()) = self.usb.changed(), if via == Via::Usb => {
                     let now = self.usb.borrow_and_update().attached(&device.udid).map(|d| d.device_id);
@@ -629,6 +631,15 @@ impl Engine {
             lasted,
             sleepy: reason == "SleepyTime",
         }
+    }
+
+    fn next_check(&self) -> tokio::time::Instant {
+        let wait = if self.library.pending() {
+            RETRY_EVERY
+        } else {
+            CHECK_EVERY
+        };
+        tokio::time::Instant::now() + wait
     }
 
     /// `Ok(true)` requests a rescan after an interruption. A phone error ends the session.

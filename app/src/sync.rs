@@ -38,6 +38,8 @@ const RECENT_SECS: i64 = 30 * 60;
 const CHUNK: u64 = 512 * 1024;
 const SPARE_BYTES: u64 = 64 * 1024 * 1024;
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// Check every camera folder once per 60 idle checks, roughly every 30 seconds.
+const FULL_EVERY: u32 = 60;
 /// The iPhone can finish saving a photo several minutes after taking it.
 /// Windows reads the date taken in the PC's time zone.
 /// A gap beyond this limit means another time zone, since nearly all differ by 30 minutes or more,
@@ -137,6 +139,9 @@ pub struct Library {
     next_invalid_heif: usize,
     subfolders: Option<Vec<String>>,
     pending: bool,
+    checks: u32,
+    /// Limit the next scan to the folders that changed during a quick check.
+    changed: Option<Vec<String>>,
     dirty: bool,
     recovered: Option<PathBuf>,
     last_save: Instant,
@@ -241,6 +246,8 @@ impl Library {
             next_invalid_heif: 0,
             subfolders: None,
             pending: false,
+            checks: 0,
+            changed: None,
             dirty: false,
             recovered: None,
             last_save: Instant::now(),
@@ -250,12 +257,19 @@ impl Library {
         })
     }
 
+    /// The last scan left a photo waiting, so the next idle check starts another scan.
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+
     pub async fn quick_check(
         &mut self,
         afc: &mut AfcClient,
         log: &Log,
     ) -> Result<bool, IdeviceError> {
         let phone = &mut Phone { afc, requests: 0 };
+        self.checks += 1;
+        self.changed = None;
         let change = 'check: {
             if let Some((folder, size, error)) = self.blocked.clone() {
                 match self.check_folder(&folder, size) {
@@ -275,12 +289,35 @@ impl Library {
                 break 'check Some("dcim");
             }
             // A new photo can appear in any camera folder without changing DCIM's timestamp.
-            for (key, folder) in &self.stored.folders {
-                if folder.mtime != 0
-                    && !matches!(phone.stat(key).await?, Probe::Found(s) if s.mtime == folder.mtime)
-                {
-                    break 'check Some("folder");
+            // Check two active folders so an edit elsewhere doesn't displace the camera folder.
+            let full = self.checks.is_multiple_of(FULL_EVERY);
+            let mut folders: Vec<_> = self
+                .stored
+                .folders
+                .iter()
+                .filter(|(_, f)| f.mtime != 0)
+                .map(|(key, f)| (f.mtime, key))
+                .collect();
+            if !full {
+                folders.sort_unstable_by(|a, b| b.cmp(a));
+                folders.truncate(2);
+            }
+            let mut changed = Vec::new();
+            for (mtime, key) in folders {
+                if !matches!(phone.stat(key).await?, Probe::Found(s) if s.mtime == mtime) {
+                    if full {
+                        break 'check Some("folder");
+                    }
+                    changed.push(key.clone());
                 }
+            }
+            if !changed.is_empty() {
+                self.changed = Some(changed);
+                break 'check Some("folder");
+            }
+            // Keep the two-second cadence for revisions to files we already found.
+            if !self.checks.is_multiple_of(4) {
+                break 'check None;
             }
             let mut versions = self.recent(4, unix_now());
             // Check one damaged file per tick so a batch of them cannot delay discovery.
@@ -367,6 +404,7 @@ impl Library {
             self.check_folder(o.folder, size)?;
             self.blocked = None;
         }
+        let changed = self.changed.take();
         self.select_folder(None, o.folder);
         self.expire(unix_now());
         if o.copy_existing && !self.stored.copy_existing {
@@ -389,7 +427,8 @@ impl Library {
         } else {
             0
         };
-        if self.subfolders.is_none() || dcim_mtime != self.stored.dcim_mtime {
+        let relist = self.subfolders.is_none() || dcim_mtime != self.stored.dcim_mtime;
+        if relist {
             let names = match dcim {
                 Probe::Found(_) => match phone.list(DCIM).await? {
                     Some(names) => names,
@@ -416,7 +455,11 @@ impl Library {
 
         let first_scan = self.stored.folders.is_empty() && !o.copy_existing;
         let mut listed = Vec::new();
-        for key in self.subfolders.clone().unwrap_or_default() {
+        let keys = match changed {
+            Some(keys) if !relist => keys,
+            _ => self.subfolders.clone().unwrap_or_default(),
+        };
+        for key in keys {
             let s = match phone.stat(&key).await? {
                 Probe::Found(s) => s,
                 Probe::Gone => continue,

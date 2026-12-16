@@ -88,6 +88,12 @@ impl Backoff {
         self.next_try.is_none_or(|next| next <= now)
     }
 
+    /// Let the next live announcement connect immediately. Keep the limit on timed retries.
+    fn cancel_wait(&mut self) {
+        self.next_try = None;
+        self.retry = None;
+    }
+
     fn fail(&mut self, now: Instant) {
         let wait = if self.streak.is_none() {
             FIRST_RETRY
@@ -113,6 +119,17 @@ struct Instance {
     trying: usize,
     /// Keep a fresh advert during backoff. The iPhone may announce only once on waking.
     waiting: Option<Vec<Address>>,
+    last: Vec<Address>,
+    /// An attempt using `last` started before Windows finished the address lookup.
+    early: bool,
+    /// After a goodbye, wait for a live announcement before trying again.
+    left: bool,
+}
+
+impl Instance {
+    fn ready(&self, now: Instant) -> bool {
+        self.trying == 0 && self.backoff.ready(now)
+    }
 }
 
 struct Attach {
@@ -194,25 +211,64 @@ impl Pacing {
     }
 
     fn seen(&mut self, seen: Option<Seen>) {
-        let Some(Seen {
-            instance,
-            addresses,
-            fresh,
-        }) = seen
-        else {
-            self.log.event("error browse stopped");
-            self.browse = None;
-            return;
+        let now = Instant::now();
+        let (instance, addresses) = match seen {
+            None => {
+                self.log.event("error browse stopped");
+                self.browse = None;
+                return;
+            }
+            Some(Seen::Left(instance)) => {
+                if let Some(state) = self.instances.get_mut(&instance) {
+                    // Windows repeats a goodbye many times.
+                    if !state.left {
+                        self.log.event(&format!("goodbye {instance}"));
+                    }
+                    state.left = true;
+                    state.waiting = None;
+                    state.early = false;
+                    state.backoff.cancel_wait();
+                }
+                return;
+            }
+            Some(Seen::Announced(instance)) => {
+                let Some(state) = self.instances.get_mut(&instance) else {
+                    return;
+                };
+                if self.session.is_some() || state.last.is_empty() || !state.ready(now) {
+                    return;
+                }
+                state.early = true;
+                (instance, state.last.clone())
+            }
+            Some(Seen::Resolved {
+                instance,
+                mut addresses,
+                fresh,
+            }) => {
+                self.log.event(&format!("advert {instance} fresh={fresh}"));
+                let state = self.instances.entry(instance.clone()).or_default();
+                let last = std::mem::replace(&mut state.last, addresses.clone());
+                if !fresh {
+                    return;
+                }
+                if let Some(route) = &self.session {
+                    // The phone may return before the engine finishes closing the old session.
+                    if state.left && matches!(route, Route::WiFi(name, _) if *name == instance) {
+                        state.waiting = Some(addresses);
+                    }
+                    return;
+                }
+                if std::mem::take(&mut state.early) {
+                    // The early attempt already covers an address the iPhone kept.
+                    addresses.retain(|a| !last.contains(a));
+                } else if !state.ready(now) {
+                    state.waiting = Some(addresses);
+                    return;
+                }
+                (instance, addresses)
+            }
         };
-        self.log.event(&format!("advert {instance} fresh={fresh}"));
-        if !fresh || self.session.is_some() {
-            return;
-        }
-        let state = self.instances.entry(instance.clone()).or_default();
-        if state.trying > 0 || !state.backoff.ready(Instant::now()) {
-            state.waiting = Some(addresses);
-            return;
-        }
         self.attempt_wifi(instance, addresses);
     }
 
@@ -224,8 +280,9 @@ impl Pacing {
             self.spawn_attempt(Route::WiFi(instance.clone(), address), provider);
         }
         let state = self.instances.entry(instance).or_default();
-        state.trying = trying;
+        state.trying += trying;
         state.waiting = None;
+        state.left = false;
     }
 
     fn spawn_attempt<P: IdeviceProvider + 'static>(&mut self, route: Route, provider: P) {
@@ -294,8 +351,9 @@ impl Pacing {
         let mut due = false;
         let mut waiting = Vec::new();
         for (name, instance) in &mut self.instances {
-            let ready = instance.trying == 0 && instance.backoff.ready(now);
-            if let Some(addresses) = instance.waiting.take_if(|_| ready) {
+            if instance.ready(now)
+                && let Some(addresses) = instance.waiting.take()
+            {
                 instance.backoff.retry = None;
                 waiting.push((name.clone(), addresses));
             } else if instance.backoff.retry.is_some_and(|at| at <= now) {
@@ -320,6 +378,7 @@ impl Pacing {
                 for instance in self.instances.values_mut() {
                     instance.trying = 0;
                     instance.waiting = None;
+                    instance.early = false;
                 }
                 if let Some(attach) = &mut self.attach {
                     attach.trying = false;
@@ -349,8 +408,13 @@ impl Pacing {
                     .event(&format!("attempt failed {} {error:?}", address.0));
                 let instance = self.instances.entry(name).or_default();
                 instance.trying = instance.trying.saturating_sub(1);
-                if instance.trying == 0 {
-                    instance.backoff.fail(now);
+                if instance.trying == 0 && !instance.left {
+                    if std::mem::take(&mut instance.early) {
+                        // The remembered addresses failed. The resolve brings the ones to try.
+                        instance.last.clear();
+                    } else {
+                        instance.backoff.fail(now);
+                    }
                 }
             }
         }
@@ -364,8 +428,17 @@ impl Pacing {
         let now = Instant::now();
         let long = lasted >= SHORT_SESSION && !sleepy;
         match route {
-            Route::WiFi(name, ..) if !long => {
-                self.instances.entry(name).or_default().backoff.fail(now);
+            Route::WiFi(name, ..) => {
+                let instance = self.instances.entry(name).or_default();
+                if !long {
+                    instance.backoff.fail(now);
+                    // A goodbye can arrive before the engine reports the session end.
+                    if instance.left {
+                        instance.backoff.cancel_wait();
+                    }
+                } else if !instance.left {
+                    self.reset_wifi();
+                }
             }
             Route::Usb(id) => {
                 if let Some(attach) = self.attach.as_mut().filter(|a| a.device.device_id == id) {
@@ -377,7 +450,6 @@ impl Pacing {
                 }
                 self.reset_wifi();
             }
-            Route::WiFi(..) => self.reset_wifi(),
         }
         self.try_usb();
     }

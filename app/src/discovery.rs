@@ -6,6 +6,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -25,14 +26,22 @@ use windows::core::{PCWSTR, PWSTR};
 const SERVICE: &str = "_apple-mobdev2._tcp.local";
 /// A restarted browse can return cached PTR records with a reduced TTL.
 const FRESH_SLACK: u32 = 10;
+/// A waking iPhone repeats its announcement while the first resolve still runs.
+const RESOLVE_WAIT: Duration = Duration::from_secs(3);
 
 pub type Address = (IpAddr, Option<u32>);
 
 #[derive(Clone, Debug)]
-pub struct Seen {
-    pub instance: String,
-    pub addresses: Vec<Address>,
-    pub fresh: bool,
+pub enum Seen {
+    /// A live answer started a resolve of this instance.
+    Announced(String),
+    Resolved {
+        instance: String,
+        addresses: Vec<Address>,
+        fresh: bool,
+    },
+    /// The instance said goodbye.
+    Left(String),
 }
 
 /// The argument is the paired HostID.
@@ -131,14 +140,14 @@ async fn resolve_instances(
     seen: mpsc::UnboundedSender<Seen>,
     mut start: impl FnMut(&str) -> io::Result<Query>,
 ) {
-    let mut pending = BTreeMap::<usize, Query>::new();
-    let mut fresh = BTreeMap::<String, bool>::new();
+    // A timestamp means this query started from a live answer, not the cache.
+    let mut pending = BTreeMap::<usize, (Query, Option<Instant>)>::new();
     while let Some((id, event)) = results.recv().await {
         match event {
             Event::Stopped => return,
             Event::Instance(name, 0) => {
-                pending.retain(|_, query| query.name != name);
-                fresh.remove(&name);
+                pending.retain(|_, (query, ..)| query.name != name);
+                let _ = seen.send(Seen::Left(name));
             }
             Event::Instance(name, ttl) => {
                 let is_fresh = {
@@ -147,30 +156,33 @@ async fn resolve_instances(
                     *largest = ttl.max(*largest);
                     ttl.saturating_add(FRESH_SLACK) >= *largest
                 };
-                *fresh.entry(name.clone()).or_default() |= is_fresh;
                 // A resolve started from a stale cache entry may never complete.
                 if is_fresh {
-                    pending.retain(|_, query| query.name != name);
+                    pending.retain(|_, (query, live)| {
+                        query.name != name || live.is_some_and(|at| at.elapsed() < RESOLVE_WAIT)
+                    });
                 }
                 // A later answer may carry a new address or follow an empty result.
-                if !pending.values().any(|query| query.name == name)
+                if !pending.values().any(|(query, ..)| query.name == name)
                     && let Ok(query) = start(&name)
                 {
-                    pending.insert(query.id, query);
+                    pending.insert(query.id, (query, is_fresh.then(Instant::now)));
+                    if is_fresh {
+                        let _ = seen.send(Seen::Announced(name));
+                    }
                 }
             }
             Event::Resolved(advert) => {
-                let (Some(query), Some(advert)) = (pending.remove(&id), advert) else {
+                let (Some((query, live)), Some(advert)) = (pending.remove(&id), advert) else {
                     continue;
                 };
-                let fresh = fresh.remove(&query.name).unwrap_or(false);
                 if !advert.matches(host_id) || advert.addresses.is_empty() {
                     continue;
                 }
-                let _ = seen.send(Seen {
+                let _ = seen.send(Seen::Resolved {
                     instance: query.name.clone(),
                     addresses: advert.addresses,
-                    fresh,
+                    fresh: live.is_some(),
                 });
             }
         }
@@ -381,7 +393,6 @@ impl Drop for NetworkChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use windows::Win32::NetworkManagement::Dns::IP6_ADDRESS;
     use windows::core::w;
 
@@ -437,9 +448,16 @@ mod tests {
 
     const PHONE: Address = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), None);
 
+    fn phone() -> Event {
+        Event::Resolved(Some(Advertisement {
+            addresses: vec![PHONE],
+            ..Default::default()
+        }))
+    }
+
     /// Inject PTR answers without registering queries with Windows.
     fn resolver(
-        answers: impl Fn(usize) -> bool + Send + 'static,
+        answers: impl Fn(usize) -> Option<Event> + Send + 'static,
     ) -> (impl Fn(u32), mpsc::UnboundedReceiver<Seen>) {
         let (events, results) = mpsc::unbounded_channel();
         let (seen, adverts) = mpsc::unbounded_channel();
@@ -451,12 +469,8 @@ mod tests {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 name: name.into(),
             };
-            if answers(resolves) {
-                let advert = Advertisement {
-                    addresses: vec![PHONE],
-                    ..Default::default()
-                };
-                let _ = resolver.send((query.id, Event::Resolved(Some(advert))));
+            if let Some(event) = answers(resolves) {
+                let _ = resolver.send((query.id, event));
             }
             Ok(query)
         };
@@ -468,32 +482,78 @@ mod tests {
         (answer, adverts)
     }
 
+    async fn next(adverts: &mut mpsc::UnboundedReceiver<Seen>) -> Seen {
+        tokio::time::timeout(Duration::from_secs(5), adverts.recv())
+            .await
+            .expect("timed out waiting for a discovery event")
+            .expect("discovery stopped")
+    }
+
+    async fn next_answer_is_fresh(adverts: &mut mpsc::UnboundedReceiver<Seen>) -> bool {
+        loop {
+            if let Seen::Resolved {
+                addresses, fresh, ..
+            } = next(adverts).await
+            {
+                assert_eq!(addresses, [PHONE]);
+                return fresh;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ttl_marks_fresh() {
-        let (answer, mut adverts) = resolver(|_| true);
-        let mut next = async || adverts.recv().await.unwrap();
+        let (answer, mut adverts) = resolver(|_| Some(phone()));
         answer(4500);
-        assert!(next().await.fresh, "a live answer is fresh");
+        assert!(next_answer_is_fresh(&mut adverts).await);
         for (ttl, fresh) in [(1967, false), (4500, true), (4491, true), (4489, false)] {
             answer(ttl);
-            let seen = next().await;
-            assert_eq!(
-                (seen.addresses, seen.fresh),
-                (vec![PHONE], fresh),
-                "TTL {ttl}"
-            );
+            assert_eq!(next_answer_is_fresh(&mut adverts).await, fresh, "TTL {ttl}");
         }
+    }
+
+    #[tokio::test]
+    async fn failed_resolve_does_not_make_a_cached_answer_fresh() {
+        let (answer, mut adverts) = resolver(|n| {
+            Some(if n == 1 {
+                Event::Resolved(None)
+            } else {
+                phone()
+            })
+        });
+        answer(4500);
+        assert!(matches!(next(&mut adverts).await, Seen::Announced(_)));
+        answer(1967);
+        assert!(!next_answer_is_fresh(&mut adverts).await);
     }
 
     #[tokio::test]
     async fn live_answer_replaces_a_resolve_that_never_completes() {
         // The second resolve starts from a stale cache entry while the iPhone is away.
-        let (answer, mut adverts) = resolver(|resolve| resolve != 2);
+        let (answer, mut adverts) = resolver(|resolve| (resolve != 2).then(phone));
         answer(4500);
-        assert!(adverts.recv().await.unwrap().fresh);
+        assert!(next_answer_is_fresh(&mut adverts).await);
         answer(1967);
         answer(4500);
-        let back = tokio::time::timeout(Duration::from_secs(5), adverts.recv()).await;
-        assert!(matches!(back, Ok(Some(Seen { fresh: true, .. }))));
+        assert!(next_answer_is_fresh(&mut adverts).await);
+    }
+
+    #[tokio::test]
+    async fn live_answer_and_goodbye_are_reported_without_a_resolve() {
+        // No resolve completes.
+        let (answer, mut adverts) = resolver(|_| None);
+        answer(4500);
+        assert!(matches!(next(&mut adverts).await, Seen::Announced(_)));
+        answer(0);
+        assert!(matches!(next(&mut adverts).await, Seen::Left(_)));
+    }
+
+    #[tokio::test]
+    async fn repeated_live_answer_keeps_the_running_resolve() {
+        // Only the first resolve completes, after the waking iPhone repeats its announcement.
+        let (answer, mut adverts) = resolver(|resolve| (resolve == 1).then(phone));
+        answer(4500);
+        answer(4500);
+        assert!(next_answer_is_fresh(&mut adverts).await);
     }
 }
