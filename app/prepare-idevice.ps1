@@ -37,5 +37,6 @@ git -C $prepared init -q
 if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the dependency patch directory.' }
 git -C $prepared -c core.autocrlf=false apply --whitespace=nowarn (Join-Path $PSScriptRoot 'idevice-pairing.patch')
 if ($LASTEXITCODE -ne 0) { throw "Could not apply the pairing fixes to $crate." }
+Remove-Item -LiteralPath (Join-Path $prepared '.git') -Recurse -Force
 Confirm-PatchedSource $prepared
 [IO.Directory]::Move($prepared, $source)
