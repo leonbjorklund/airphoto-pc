@@ -224,11 +224,12 @@ fn newest_picture(photos: &[(PathBuf, i64)], after: Option<i64>) -> Option<(Path
         after.is_none_or(|cutoff| *taken > cutoff)
             && (sync::is_picture_path(path) || !pictured.contains(&path.file_stem()))
     });
+    let mut count = 0;
     // Photos taken in the same second rank by name, as the thumbnails do.
     let (newest, _) = recent
-        .clone()
+        .inspect(|_| count += 1)
         .max_by_key(|(path, taken)| (*taken, path.file_name()))?;
-    Some((newest.clone(), recent.count()))
+    Some((newest.clone(), count))
 }
 
 fn grouped(n: usize) -> String {
