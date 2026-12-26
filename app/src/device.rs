@@ -87,7 +87,7 @@ pub enum Usb {
 impl Usb {
     pub fn attached(&self, udid: &str) -> Option<&UsbmuxdDevice> {
         match self {
-            Self::Devices(devices) => devices.iter().find(|d| d.udid == udid),
+            Self::Devices(devices) => devices.iter().find(|d| d.udid.eq_ignore_ascii_case(udid)),
             Self::Unavailable => None,
         }
     }
@@ -113,29 +113,37 @@ pub fn watch_usb(addr: UsbmuxdAddr, log: Log) -> watch::Receiver<Usb> {
     receiver
 }
 
-async fn listen(addr: &UsbmuxdAddr) -> Result<Box<dyn ReadWrite>, IdeviceError> {
+async fn mux_request(
+    addr: &UsbmuxdAddr,
+    fields: &[(&str, &str)],
+) -> Result<(Box<dyn ReadWrite>, RawPacket), IdeviceError> {
     io(async {
         let mut socket = addr.to_socket().await?;
         let (version, kind) = (
             UsbmuxdConnection::XML_PLIST_VERSION,
             UsbmuxdConnection::PLIST_MESSAGE_TYPE,
         );
-        let listen = [("MessageType", "Listen")].into_iter().collect();
-        let request: Vec<u8> = RawPacket::new(listen, version, kind, 0).into();
+        let fields = fields.iter().copied().collect();
+        let request: Vec<u8> = RawPacket::new(fields, version, kind, 0).into();
         socket.write_all(&request).await?;
         let reply = read_packet(&mut socket).await?;
-        match reply
-            .plist
-            .get("Number")
-            .and_then(|n| n.as_unsigned_integer())
-        {
-            Some(0) => Ok(socket),
-            _ => Err(IdeviceError::UnexpectedResponse(
-                "usbmuxd refused Listen".into(),
-            )),
-        }
+        Ok((socket, reply))
     })
     .await
+}
+
+async fn listen(addr: &UsbmuxdAddr) -> Result<Box<dyn ReadWrite>, IdeviceError> {
+    let (socket, reply) = mux_request(addr, &[("MessageType", "Listen")]).await?;
+    match reply
+        .plist
+        .get("Number")
+        .and_then(|n| n.as_unsigned_integer())
+    {
+        Some(0) => Ok(socket),
+        _ => Err(IdeviceError::UnexpectedResponse(
+            "usbmuxd refused Listen".into(),
+        )),
+    }
 }
 
 async fn read_packet(socket: &mut (impl AsyncRead + Unpin)) -> Result<RawPacket, IdeviceError> {
@@ -325,20 +333,18 @@ pub async fn pair<P: IdeviceProvider>(
     save(&pairing).map_err(|e| DeviceError::Failed(format!("Can't save the pairing: {e}")))?;
     step(PairStep::Pairing);
     io(lockdown.start_session(&pairing)).await.map_err(fail)?;
-    io(lockdown.set_value("EnableWifiConnections", true.into(), Some(WIFI_DOMAIN)))
-        .await
-        .map_err(fail)?;
-    let wifi = io(lockdown.get_value(Some("EnableWifiConnections"), Some(WIFI_DOMAIN)))
-        .await
-        .map_err(fail)?;
-    if wifi.as_boolean() != Some(true) {
-        return Err(DeviceError::Failed(
-            "The iPhone did not enable Wi-Fi connections.".into(),
-        ));
-    }
+    enable_wifi(&mut lockdown).await?;
     let name = io(device_name(&mut lockdown))
         .await
         .unwrap_or_else(|_| "iPhone".into());
+    Ok(finish_pairing(lockdown, pairing, name).await)
+}
+
+pub async fn finish_pairing(
+    mut lockdown: LockdownClient,
+    pairing: PairingFile,
+    name: String,
+) -> Paired {
     let clock = io(lockdown.get_value(Some("TimeIntervalSince1970"), None))
         .await
         .ok()
@@ -355,12 +361,12 @@ pub async fn pair<P: IdeviceProvider>(
             false,
         ),
     };
-    Ok(Paired {
+    Paired {
         pairing,
         name,
         cutoff,
         cutoff_from_iphone,
-    })
+    }
 }
 
 pub fn wifi_provider(address: Address, pairing: &PairingFile) -> TcpProvider {
@@ -372,31 +378,137 @@ pub fn wifi_provider(address: Address, pairing: &PairingFile) -> TcpProvider {
     }
 }
 
-/// USB identifies the phone by UDID. A remembered Wi-Fi address must authenticate again.
-pub async fn unpair(
-    usb: Option<UsbmuxdProvider>,
-    wifi: Option<Address>,
-    pairing: PairingFile,
-) -> Result<(), IdeviceError> {
-    if let Some(usb) = usb {
-        let result = io(async {
-            LockdownClient::connect(&usb)
-                .await?
-                .unpair(&pairing.host_id)
-                .await
-        })
-        .await;
-        if result.is_ok() || wifi.is_none() {
-            return result;
-        }
+/// Apple's service returns Result 2 for a missing record. The crate's
+/// get_pair_record merges this reply with other service errors.
+pub async fn windows_pairing(
+    addr: &UsbmuxdAddr,
+    udid: &str,
+) -> Result<Option<PairingFile>, DeviceError> {
+    // The ID can come from device.json. Apple uses it as a file name.
+    if udid.is_empty() || !udid.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return Err(DeviceError::Failed("Invalid iPhone identifier".into()));
     }
-    let address = wifi.ok_or(IdeviceError::DeviceNotFound)?;
+    let fail = |e| device_error(e, Via::Usb);
+    let (_, reply) = mux_request(
+        addr,
+        &[("MessageType", "ReadPairRecord"), ("PairRecordID", udid)],
+    )
+    .await
+    .map_err(fail)?;
+    let response = &reply.plist;
+    let unreadable = || DeviceError::Failed("Can't read the Windows pairing".into());
+    let Some(data) = response.get("PairRecordData") else {
+        let kind = response.get("MessageType").and_then(|v| v.as_string());
+        let number = response.get("Number").and_then(|v| v.as_unsigned_integer());
+        return if (kind, number) == (Some("Result"), Some(2)) {
+            Ok(None)
+        } else {
+            Err(unreadable())
+        };
+    };
+    let mut pairing =
+        PairingFile::from_bytes(data.as_data().ok_or_else(unreadable)?).map_err(fail)?;
+    if pairing.host_id.is_empty()
+        || pairing
+            .udid
+            .as_ref()
+            .is_some_and(|id| !id.eq_ignore_ascii_case(udid))
+    {
+        return Err(DeviceError::Failed("Unexpected Windows pairing".into()));
+    }
+    pairing.escrow_bag = None;
+    pairing.root_private_key = Vec::new();
+    Ok(Some(pairing))
+}
+
+async fn wifi_enabled(lockdown: &mut LockdownClient) -> Result<bool, IdeviceError> {
+    let wifi = lockdown
+        .get_value(Some("EnableWifiConnections"), Some(WIFI_DOMAIN))
+        .await?;
+    Ok(wifi.as_boolean() == Some(true))
+}
+
+pub async fn ensure_wifi(lockdown: &mut LockdownClient) -> Result<(), DeviceError> {
+    if io(wifi_enabled(lockdown))
+        .await
+        .map_err(|e| device_error(e, Via::Usb))?
+    {
+        return Ok(());
+    }
+    enable_wifi(lockdown).await
+}
+
+async fn enable_wifi(lockdown: &mut LockdownClient) -> Result<(), DeviceError> {
     io(async {
-        let mut lockdown = LockdownClient::connect(&wifi_provider(address, &pairing)).await?;
-        lockdown.start_session(&pairing).await?;
-        lockdown.unpair(pairing.host_id).await
+        lockdown
+            .set_value("EnableWifiConnections", true.into(), Some(WIFI_DOMAIN))
+            .await?;
+        if !wifi_enabled(lockdown).await? {
+            return Err(IdeviceError::UnexpectedResponse(
+                "The iPhone did not enable Wi-Fi connections.".into(),
+            ));
+        }
+        Ok(())
     })
     .await
+    .map_err(|e| device_error(e, Via::Usb))
+}
+
+async fn identity(lockdown: &mut LockdownClient, udid: &str) -> Result<String, IdeviceError> {
+    let id = lockdown.get_value(Some("UniqueDeviceID"), None).await?;
+    if !id
+        .as_string()
+        .is_some_and(|id| id.eq_ignore_ascii_case(udid))
+        || lockdown
+            .get_value(Some("DeviceClass"), None)
+            .await?
+            .as_string()
+            != Some("iPhone")
+    {
+        return Err(IdeviceError::DeviceNotFound);
+    }
+    let name = device_name(lockdown).await?;
+    if name.trim().is_empty() {
+        return Err(IdeviceError::DeviceNotFound);
+    }
+    Ok(name)
+}
+
+pub async fn identify_usb(
+    provider: &UsbmuxdProvider,
+    pairing: &PairingFile,
+) -> Result<Option<(LockdownClient, String)>, DeviceError> {
+    let fail = |e| device_error(e, Via::Usb);
+    let mut lockdown = io(LockdownClient::connect(provider)).await.map_err(fail)?;
+    match io(lockdown.start_session(pairing)).await {
+        Err(IdeviceError::InvalidHostID) => return Ok(None),
+        Err(e) => return Err(fail(e)),
+        Ok(_) => {}
+    }
+    let name = io(identity(&mut lockdown, &provider.udid))
+        .await
+        .map_err(fail)?;
+    Ok(Some((lockdown, name)))
+}
+
+/// A Bonjour match is only a hint. Read identity over the authenticated session
+/// without starting the photo service or changing the phone's Wi-Fi settings.
+pub async fn identify(
+    address: Address,
+    pairing: &PairingFile,
+    udid: &str,
+) -> Result<(LockdownClient, String), DeviceError> {
+    io(async {
+        let mut lockdown = LockdownClient::connect(&wifi_provider(address, pairing)).await?;
+        lockdown.start_session(pairing).await?;
+        let name = identity(&mut lockdown, udid).await?;
+        if !wifi_enabled(&mut lockdown).await? {
+            return Err(IdeviceError::DeviceNotFound);
+        }
+        Ok((lockdown, name))
+    })
+    .await
+    .map_err(|e| device_error(e, Via::WiFi))
 }
 
 /// Wi-Fi requires a heartbeat and encryption for every service.

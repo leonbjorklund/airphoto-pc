@@ -12,13 +12,14 @@ use idevice::usbmuxd::{UsbmuxdAddr, UsbmuxdDevice};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{mpsc, watch};
 
-use crate::connect::{self, Ended, Found};
+use crate::connect::{self, Ended, Found, Pairing};
 use crate::device::{self, DeviceError, LABEL, PairStep, Paired, Session, Usb, Via};
-use crate::discovery::{self, Address, Browser};
+use crate::discovery::{self, Browser};
 use crate::log::Log;
 use crate::shell;
 use crate::store::{self, Device, Settings};
 use crate::sync::{self, Library, Progress, ScanOptions, SyncError};
+use crate::trusted::{self, WindowsDevices};
 use crate::ui::{self, Command, Setting, Shared, Syncing, Thumb};
 
 static NATIVE_HEIC: LazyLock<bool> =
@@ -38,10 +39,17 @@ const NOTIFY_WITHIN: Duration = Duration::from_secs(60 * 60);
 const APPLE_MISSING: &str = "Reinstall the app";
 const PLUG_IN: &str = "Plug in iPhone";
 const TRUST: &str = "Tap Trust";
+const UNLOCK: &str = "Unlock iPhone";
 const PAIRING: &str = "Pairing";
 const PAIRING_FAILED: &str = "Unplug and try again";
 
-type Attempt = Pin<Box<dyn Future<Output = Result<Paired, DeviceError>> + Send>>;
+enum UsbSetup {
+    Paired(Paired),
+    Offer(trusted::Candidate),
+}
+
+type Attempt = Pin<Box<dyn Future<Output = Result<UsbSetup, DeviceError>> + Send>>;
+type Selection = (Device, Option<Pairing>);
 
 struct Engine {
     app: AppHandle,
@@ -52,8 +60,9 @@ struct Engine {
     library: Library,
     usbmuxd: UsbmuxdAddr,
     browse: Browser,
+    windows_devices: WindowsDevices,
     usb: watch::Receiver<Usb>,
-    /// Set by a new USB pairing until its first Wi-Fi session opens.
+    /// Set by a new pairing until its first Wi-Fi session opens.
     awaiting_first_wifi: bool,
     /// Pending announcements survive an interrupted scan.
     copied: Vec<(PathBuf, i64)>,
@@ -74,6 +83,7 @@ pub fn spawn(
     log: Log,
     usbmuxd: UsbmuxdAddr,
     browse: Browser,
+    windows_devices: WindowsDevices,
 ) {
     app.manage(log.clone());
     let load = || -> Result<_, (&str, io::Error)> {
@@ -83,11 +93,12 @@ pub fn spawn(
             library.select_folder(None, &settings.folder);
         }
         let paired = match store::load_device(&data_dir).map_err(|e| ("device.json", e))? {
+            Some(device) if device.windows_pairing.is_some() => Some((device, None)),
             Some(device) => {
                 let pairing = store::load_pairing(&data_dir)
                     .and_then(|pairing| pairing.ok_or(io::ErrorKind::NotFound.into()))
                     .map_err(|e| ("pairing.plist", e))?;
-                Some((device, pairing))
+                Some((device, Some(pairing.into())))
             }
             None => None,
         };
@@ -120,6 +131,7 @@ pub fn spawn(
             library,
             usbmuxd,
             browse,
+            windows_devices,
             usb,
             awaiting_first_wifi: false,
             copied: Vec::new(),
@@ -184,6 +196,7 @@ fn show_status(
         v.step = step;
         v.via = via;
         v.iphone = iphone.map(str::to_owned);
+        v.offer = None;
         v.status = status.into();
     });
 }
@@ -293,7 +306,7 @@ fn plain(e: &io::Error) -> String {
 }
 
 impl Engine {
-    async fn run(mut self, paired: Option<(Device, PairingFile)>) {
+    async fn run(mut self, paired: Option<Selection>) {
         if self.settings.moving_from.is_some() {
             self.finish_move();
         } else {
@@ -301,13 +314,13 @@ impl Engine {
         }
         let app = self.app.clone();
         let shared = app.state::<Shared>();
+        let mut refused = Vec::new();
         let (mut device, mut pairing) = match paired {
             Some(paired) => paired,
-            None => self.pair(None, None).await,
+            None => self.pair(None, &mut refused).await,
         };
         loop {
             let udid = device.udid.clone();
-            let mut last_wifi = None;
             self.cutoff = device.cutoff;
             let forget = Arc::new(tokio::sync::Notify::new());
             *shared.forget.lock().unwrap() = Some(forget.clone());
@@ -315,18 +328,16 @@ impl Engine {
                 (device, pairing) = tokio::select! {
                     () = forget.notified() => break,
                     next = async {
-                        let lost = if device.trust_lost {
-                            device
-                        } else {
-                            self.connect(device, pairing, &mut last_wifi).await
+                        let lost = match pairing {
+                            Some(record) if !device.trust_lost => self.connect(device, record).await,
+                            _ => device,
                         };
-                        self.pair(Some(lost), None).await
+                        self.pair(Some(lost), &mut Vec::new()).await
                     } => next,
                 };
             }
             *shared.poke.lock().unwrap() = None;
-            // A trust prompt may have saved a new HostID before pairing finished.
-            let saved = store::load_pairing(&self.data_dir);
+            // Unpair on the iPhone can also revoke Apple's Windows pairing.
             self.library = loop {
                 match store::forget(&self.data_dir).and_then(|()| Library::load(&self.data_dir)) {
                     Ok(library) => break library,
@@ -338,23 +349,8 @@ impl Engine {
                 }
             };
             // A forgotten iPhone still on USB must be unplugged before it can pair again.
-            let usb = self.usb.borrow().attached(&udid).cloned();
-            let ignored = usb.as_ref().map(|phone| phone.device_id);
-            match saved {
-                Ok(Some(pairing)) if usb.is_some() || last_wifi.is_some() => {
-                    let usb = usb.map(|phone| phone.to_provider(self.usbmuxd.clone(), LABEL));
-                    let log = self.log.clone();
-                    tokio::spawn(async move {
-                        match device::unpair(usb, last_wifi, pairing).await {
-                            Ok(()) => log.event("unpaired on iPhone"),
-                            Err(e) => log.event(&format!("could not unpair on iPhone: {e}")),
-                        }
-                    });
-                }
-                Err(e) => self
-                    .log
-                    .event(&format!("could not read pairing to unpair: {e}")),
-                _ => {}
+            if let Some(phone) = self.usb.borrow().attached(&udid) {
+                refused.push(phone.device_id);
             }
             self.log.event(&format!("forgot {udid}"));
             *shared.forget.lock().unwrap() = None;
@@ -362,68 +358,246 @@ impl Engine {
             self.move_error = None;
             self.copied.clear();
             self.refresh_photos(true);
-            (device, pairing) = self.pair(None, ignored).await;
+            (device, pairing) = self.pair(None, &mut refused).await;
         }
     }
 
     /// After trust loss, pair only the same iPhone and preserve its cutoff.
-    async fn pair(&mut self, lost: Option<Device>, ignored: Option<u32>) -> (Device, PairingFile) {
+    async fn pair(&mut self, lost: Option<Device>, refused: &mut Vec<u32>) -> Selection {
         let name = lost.as_ref().map(|device| device.name.clone());
         let only = lost.as_ref().map(|device| device.udid.as_str());
+        let windows = lost
+            .as_ref()
+            .filter(|d| !d.trust_lost)
+            .and_then(|d| d.windows_pairing.as_deref());
         let none = || -> Attempt { Box::pin(std::future::pending()) };
         let mut current: Option<UsbmuxdDevice> = None;
         let mut attempt = none();
-        let mut refused: Vec<u32> = ignored.into_iter().collect();
-        self.wait_for_iphone(name.as_deref());
+        if lost.is_none() {
+            self.wait_for_iphone(None);
+        }
         self.usb.mark_changed();
         loop {
             tokio::select! {
                 Ok(()) = self.usb.changed() => {
-                    let devices: Vec<UsbmuxdDevice> = match &*self.usb.borrow_and_update() {
-                        Usb::Devices(devices) => devices
+                    let (available, devices): (_, Vec<UsbmuxdDevice>) = match &*self.usb.borrow_and_update() {
+                        Usb::Devices(devices) => (true, devices
                             .iter()
-                            .filter(|d| only.is_none_or(|udid| d.udid == udid))
+                            .filter(|d| only.is_none_or(|udid| d.udid.eq_ignore_ascii_case(udid)))
                             .cloned()
-                            .collect(),
-                        Usb::Unavailable => Vec::new(),
+                            .collect()),
+                        Usb::Unavailable => (false, Vec::new()),
                     };
-                    refused.retain(|id| devices.iter().any(|d| d.device_id == *id));
-                    let unplugged = current
-                        .as_ref()
-                        .is_some_and(|c| !devices.iter().any(|d| d.device_id == c.device_id));
-                    if unplugged {
-                        (current, attempt) = (None, none());
+                    if available && current.is_none()
+                        && let (Some(udid), Some(expected)) = (only, windows)
+                        && let Some(record) = trusted::restore(&self.usbmuxd, udid, expected).await
+                    {
+                        return (lost.unwrap(), Some(record.into()));
                     }
-                    if current.is_none() {
-                        current = devices.into_iter().find(|d| !refused.contains(&d.device_id));
-                        match &current {
-                            Some(iphone) => {
-                                self.activity(None);
-                                attempt = self.attempt(iphone, name.clone());
-                            }
-                            None if refused.is_empty() || unplugged => {
-                                self.wait_for_iphone(name.as_deref());
-                            }
-                            None => {}
+                    refused.retain(|id| devices.iter().any(|d| d.device_id == *id));
+                    if let Some(active) = &current {
+                        if devices.iter().any(|d| d.device_id == active.device_id) {
+                            continue;
                         }
+                        attempt = none();
+                    }
+                    let unplugged = current.is_some();
+                    current = devices.into_iter().find(|d| !refused.contains(&d.device_id));
+                    if current.is_some() || refused.is_empty() || unplugged {
+                        self.wait_for_iphone(name.as_deref());
+                    }
+                    if let Some(iphone) = &current {
+                        attempt = self.attempt(iphone, name.clone());
+                    } else if available && lost.is_none() {
+                        if let Ok(Some(paired)) = self.windows_setup(None, None, refused).await {
+                            return paired;
+                        }
+                        self.usb.mark_changed();
                     }
                 }
                 result = &mut attempt => {
                     attempt = none();
                     let Some(iphone) = current.take() else { continue };
-                    match result.and_then(|paired| self.save_device(&iphone, paired, lost.as_ref())) {
-                        Ok(paired) => return paired,
+                    let result = match result {
+                        Ok(UsbSetup::Offer(phone)) => {
+                            self.windows_setup(Some(phone), lost.as_ref(), refused).await
+                        }
+                        Ok(UsbSetup::Paired(paired)) => {
+                            self.save_device(iphone.udid, paired, lost.as_ref(), None).map(Some)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(Some(paired)) => return paired,
+                        Ok(None) => self.wait_for_iphone(name.as_deref()),
                         Err(error) => {
                             refused.push(iphone.device_id);
                             self.show_refusal(error, name.as_deref());
-                            self.usb.mark_changed();
                         }
                     }
+                    self.usb.mark_changed();
                 }
                 Some(command) = self.commands.recv() => {
                     self.command(command);
                 }
-                () = self.app.state::<Shared>().inner().focused.notified() => self.refresh(),
+                () = self.app.state::<Shared>().inner().focused.notified() => {
+                    self.refresh();
+                    if current.is_none() && windows.is_some() {
+                        self.usb.mark_changed();
+                    }
+                }
+            }
+        }
+    }
+
+    /// An already-trusted phone can be plugged in before AirPhoto starts. Wait
+    /// for the same explicit selection as for a phone discovered on Wi-Fi.
+    async fn windows_setup(
+        &mut self,
+        usb: Option<trusted::Candidate>,
+        lost: Option<&Device>,
+        refused: &[u32],
+    ) -> Result<Option<Selection>, DeviceError> {
+        let wired = usb.is_some();
+        let (_network, net) = if wired {
+            None
+        } else {
+            discovery::network_changes().ok()
+        }
+        .unzip();
+        let mut net = net.unwrap_or_else(|| mpsc::unbounded_channel().1);
+        let addr = self.usbmuxd.clone();
+        let browse = self.browse.clone();
+        let devices = self.windows_devices.clone();
+        let attached = self.usb.clone();
+        let search = |usb| async {
+            if let Some(phone) = usb {
+                return phone;
+            }
+            // A refused or forgotten USB device must not block other iPhones.
+            let mut ids = devices();
+            ids.retain(|id| attached.borrow().attached(id).is_none());
+            trusted::find(addr.clone(), browse.clone(), ids).await
+        };
+        let mut finding = Box::pin(search(usb));
+        let mut candidate: Option<trusted::Candidate> = None;
+        let mut save_error = None;
+        loop {
+            let command = tokio::select! {
+                biased;
+                Ok(()) = self.usb.changed() => {
+                    if candidate.as_ref().is_some_and(|phone| phone.current(&self.usb.borrow(), refused)) {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Some(()) = net.recv() => {
+                    while net.try_recv().is_ok() {}
+                    Command::Rediscover
+                }
+                () = async { candidate.as_mut().unwrap().left().await }, if candidate.is_some() => {
+                    Command::Rediscover
+                }
+                phone = &mut finding, if candidate.is_none() => {
+                    ui::publish(&self.app, |v| {
+                        v.offer = Some(phone.offer.clone());
+                        v.activity = save_error.clone().or_else(|| self.move_error.clone());
+                    });
+                    candidate = Some(phone);
+                    continue;
+                }
+                Some(command) = self.commands.recv() => command,
+                () = self.app.state::<Shared>().inner().focused.notified() => {
+                    self.refresh();
+                    if candidate.is_some() { continue; }
+                    Command::Rediscover
+                }
+            };
+            let failure = match command {
+                Command::Rediscover if !wired => None,
+                Command::Connect(token) => {
+                    let Some(mut phone) = candidate.take_if(|phone| phone.offer.token == token)
+                    else {
+                        continue;
+                    };
+                    phone.offer.connecting = true;
+                    let Some(accepted) = self.accept_offer(&phone, refused).await else {
+                        return Ok(None);
+                    };
+                    let saving = accepted.is_ok();
+                    let result = accepted.and_then(|paired| {
+                        self.save_device(phone.udid.clone(), paired, lost, Some(&phone))
+                    });
+                    match result {
+                        Ok(pair) => {
+                            self.activity(None);
+                            return Ok(Some(pair));
+                        }
+                        Err(error) if wired => return Err(error),
+                        Err(error) if saving => {
+                            self.log.event(&format!("error pairing {error:?}"));
+                            save_error = Some("Can't save the pairing".into());
+                            save_error.clone()
+                        }
+                        Err(_) => {
+                            save_error = None;
+                            Some("Couldn't connect via Wi-Fi".into())
+                        }
+                    }
+                }
+                other => {
+                    self.command(other);
+                    continue;
+                }
+            };
+            candidate = None;
+            ui::publish(&self.app, |v| {
+                v.offer = None;
+                if failure.is_some() {
+                    v.activity = failure;
+                }
+            });
+            finding.set(search(None));
+        }
+    }
+
+    async fn accept_offer(
+        &mut self,
+        phone: &trusted::Candidate,
+        refused: &[u32],
+    ) -> Option<Result<Paired, DeviceError>> {
+        ui::publish(&self.app, |v| {
+            v.offer = Some(phone.offer.clone());
+            v.activity = None;
+        });
+        let addr = self.usbmuxd.clone();
+        let app = self.app.clone();
+        let accept = async {
+            let mut locked = false;
+            loop {
+                match phone.accept(&addr).await {
+                    Err(DeviceError::Locked) => {
+                        if !locked {
+                            ui::publish(&app, |v| v.activity = Some(UNLOCK.into()));
+                            locked = true;
+                        }
+                        tokio::time::sleep(LOCKED_RETRY).await;
+                    }
+                    result => return result,
+                }
+            }
+        };
+        tokio::pin!(accept);
+        loop {
+            tokio::select! {
+                biased;
+                Ok(()) = self.usb.changed() => {
+                    if !phone.current(&self.usb.borrow(), refused) {
+                        return None;
+                    }
+                }
+                result = &mut accept => return Some(result),
+                Some(command) = self.commands.recv() => { self.command(command); }
             }
         }
     }
@@ -447,7 +621,7 @@ impl Engine {
             let mut step = |step: PairStep| {
                 let (bit, name, view) = match step {
                     PairStep::Trust => (1, "trust", Some((2, TRUST))),
-                    PairStep::Locked => (2, "locked", None),
+                    PairStep::Locked => (2, "locked", (shown & 1 == 0).then_some((2, UNLOCK))),
                     PairStep::Pairing => (4, "pairing", Some((3, PAIRING))),
                 };
                 if shown & bit == 0 {
@@ -459,32 +633,48 @@ impl Engine {
                 }
             };
             let save = |pairing: &PairingFile| store::save_pairing(&data_dir, pairing);
-            let buid = device::system_buid(&addr).await?;
             let provider = iphone.to_provider(addr, LABEL);
             loop {
-                match device::pair(&provider, &iphone.udid, buid.clone(), &mut step, &save).await {
+                // Creating another host for this PC can invalidate the working Windows pairing.
+                let result = match trusted::Candidate::usb(&provider).await {
+                    Ok(Some(phone)) => return Ok(UsbSetup::Offer(phone)),
+                    Ok(None) => {
+                        let buid = device::system_buid(&provider.addr).await?;
+                        device::pair(&provider, &iphone.udid, buid, &mut step, &save).await
+                    }
+                    Err(DeviceError::Locked) => {
+                        step(PairStep::Locked);
+                        Err(DeviceError::Locked)
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
                     Err(DeviceError::Locked) => tokio::time::sleep(LOCKED_RETRY).await,
-                    result => break result,
+                    result => break result.map(UsbSetup::Paired),
                 }
             }
         })
     }
 
-    /// Startup treats `device.json` as proof that the pairing record was saved.
     fn save_device(
         &mut self,
-        iphone: &UsbmuxdDevice,
+        udid: String,
         paired: Paired,
         lost: Option<&Device>,
-    ) -> Result<(Device, PairingFile), DeviceError> {
+        windows: Option<&trusted::Candidate>,
+    ) -> Result<Selection, DeviceError> {
         let device = Device {
-            udid: iphone.udid.clone(),
+            udid,
             name: paired.name,
             cutoff: lost.map_or(paired.cutoff, |lost| lost.cutoff),
             trust_lost: false,
+            windows_pairing: windows.map(|phone| phone.fingerprint.clone()),
         };
         store::save_device(&self.data_dir, &device)
             .map_err(|e| DeviceError::Failed(format!("Can't save the pairing: {e}")))?;
+        if windows.is_some() {
+            self.logged(store::remove_pairing(&self.data_dir));
+        }
         self.awaiting_first_wifi = lost.is_none();
         let source = match (lost, paired.cutoff_from_iphone) {
             (Some(_), _) => "kept",
@@ -495,7 +685,13 @@ impl Engine {
             "paired {} cutoff={} cutoff_source={source}",
             device.udid, device.cutoff
         ));
-        Ok((device, paired.pairing))
+        Ok((
+            device,
+            Some(Pairing {
+                record: paired.pairing,
+                verified_wifi: windows.and_then(trusted::Candidate::verified_wifi),
+            }),
+        ))
     }
 
     fn show_refusal(&self, error: DeviceError, lost: Option<&str>) {
@@ -509,12 +705,7 @@ impl Engine {
     }
 
     /// Returns when the iPhone loses trust.
-    async fn connect(
-        &mut self,
-        mut device: Device,
-        pairing: PairingFile,
-        last_wifi: &mut Option<Address>,
-    ) -> Device {
+    async fn connect(&mut self, mut device: Device, pairing: Pairing) -> Device {
         let (_network, net) = discovery::network_changes().ok().unzip();
         let mut connector = connect::spawn(
             self.usbmuxd.clone(),
@@ -530,10 +721,9 @@ impl Engine {
         loop {
             tokio::select! {
                 found = connector.found.recv() => {
-                    let Some(Found::Session(session, address)) = found else { break };
-                    if let Some(address) = address {
+                    let Some(Found::Session(session)) = found else { break };
+                    if session.via == Via::WiFi {
                         self.awaiting_first_wifi = false;
-                        *last_wifi = Some(address);
                     }
                     let ended = self.session(session, &mut device).await;
                     let _ = connector.ended.send(ended).await;
@@ -759,6 +949,7 @@ impl Engine {
     /// Returns whether the connected iPhone needs an immediate scan.
     fn command(&mut self, command: Command) -> bool {
         match command {
+            Command::Connect(_) | Command::Rediscover => false,
             Command::Set(setting, on) => {
                 let lift =
                     matches!(setting, Setting::CopyExisting) && on && !self.settings.copy_existing;

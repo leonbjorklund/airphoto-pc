@@ -20,13 +20,28 @@ const RETRY: Duration = Duration::from_secs(30);
 const STREAK: Duration = Duration::from_secs(600);
 
 pub enum Found {
-    Session(Session, Option<Address>),
+    Session(Session),
     TrustLost,
 }
 
 pub struct Ended {
     pub lasted: Duration,
     pub sleepy: bool,
+}
+
+pub struct Pairing {
+    pub record: PairingFile,
+    /// Just authenticated during setup. The phone may not announce itself again.
+    pub verified_wifi: Option<(String, Address)>,
+}
+
+impl From<PairingFile> for Pairing {
+    fn from(record: PairingFile) -> Self {
+        Self {
+            record,
+            verified_wifi: None,
+        }
+    }
 }
 
 pub struct Connector {
@@ -47,7 +62,7 @@ pub fn spawn(
     usb_addr: UsbmuxdAddr,
     usb: watch::Receiver<Usb>,
     udid: String,
-    pairing: PairingFile,
+    pairing: Pairing,
     browser: Browser,
     net: mpsc::UnboundedReceiver<()>,
     log: Log,
@@ -55,10 +70,10 @@ pub fn spawn(
     let (found_sender, found) = mpsc::channel(1);
     let (ended, ended_receiver) = mpsc::channel(1);
     let (poke, pokes) = mpsc::unbounded_channel();
-    let pacing = Pacing {
+    let mut pacing = Pacing {
         usb_addr,
         udid,
-        pairing,
+        pairing: pairing.record,
         browser,
         log,
         browse: None,
@@ -67,6 +82,11 @@ pub fn spawn(
         attempts: JoinSet::new(),
         session: None,
     };
+    if let Some((instance, address)) = pairing.verified_wifi {
+        let state = pacing.instances.entry(instance.clone()).or_default();
+        state.last.push(address);
+        pacing.attempt_wifi(instance, vec![address]);
+    }
     let task = tokio::spawn(pacing.run(found_sender, ended_receiver, pokes, usb, net));
     Connector {
         found,
@@ -194,7 +214,7 @@ impl Pacing {
 
     fn restart_browse(&mut self) {
         self.browse = None;
-        match (self.browser)(&self.pairing.host_id) {
+        match (self.browser)() {
             Ok(browse) => self.browse = Some(browse),
             Err(e) => self.log.event(&format!("error browse {e}")),
         }
@@ -243,9 +263,14 @@ impl Pacing {
             }
             Some(Seen::Resolved {
                 instance,
-                mut addresses,
+                advert,
                 fresh,
             }) => {
+                // Older paired iPhones omit the tags. The certificate authenticates every session.
+                if !advert.tags.is_empty() && !advert.matches(&self.pairing.host_id) {
+                    return;
+                }
+                let mut addresses = advert.addresses;
                 self.log.event(&format!("advert {instance} fresh={fresh}"));
                 let state = self.instances.entry(instance.clone()).or_default();
                 let last = std::mem::replace(&mut state.last, addresses.clone());
@@ -383,12 +408,8 @@ impl Pacing {
                 if let Some(attach) = &mut self.attach {
                     attach.trying = false;
                 }
-                let wifi = match &route {
-                    Route::Usb(_) => None,
-                    Route::WiFi(_, address) => Some(*address),
-                };
                 self.session = Some(route);
-                return Some(Found::Session(session, wifi));
+                return Some(Found::Session(session));
             }
             Err(error) => error,
         };

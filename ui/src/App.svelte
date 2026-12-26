@@ -2,6 +2,7 @@
   export interface View {
     step: number | null;
     iphone: string | null;
+    offer: { name: string; token: string; via: "usb" | "wifi"; connecting: boolean } | null;
     via: "usb" | "wifi" | null;
     status: string;
     activity: string | null;
@@ -153,10 +154,11 @@
   {#if view?.folder}
     {@const photoSlots = view.incoming ? 2 : 3}
     {@const folderThumb = view.thumbs[photoSlots]}
+    {@const usbOffer = view.offer?.via === "usb" ? view.offer : null}
     <section class="iphone">
-      <Phone step={view.step} via={view.via} />
+      <Phone step={usbOffer ? (usbOffer.connecting ? 3 : 2) : view.step} via={view.via} />
       <div>
-        {#if view.iphone !== null}
+        {#if view.iphone !== null && !view.offer}
           <p id="iphone" title={view.iphone}>{view.iphone}</p>
         {/if}
         {#if view.step === null}
@@ -170,7 +172,7 @@
               {view.via === null ? "Idle" : "Ready"}
             {/if}
           </p>
-        {:else}
+        {:else if !usbOffer}
           <ol id="steps" aria-label={view.step > steps.length ? view.status : undefined}>
             {#each steps as step, index}
               {@const current = view.step === index + 1}
@@ -184,6 +186,22 @@
               </li>
             {/each}
           </ol>
+        {/if}
+        {#if view.offer}
+          {#key view.offer.token}
+            {@const { name, token, via, connecting } = view.offer}
+            {@const action = connecting ? "Connecting" : via === "usb" ? "Connect" : "Connect via Wi-Fi"}
+            <button
+              class="connect-offer"
+              title={name}
+              disabled={connecting}
+              aria-label={`${action} to ${name}`}
+              onclick={() => invoke("connect_iphone", { token })}
+            >
+              {action}
+              <bdi>{name}</bdi>
+            </button>
+          {/key}
         {/if}
         {#if view.activity !== null}
           {@render activity(view.activity)}
@@ -383,6 +401,7 @@
   }
 
   #iphone,
+  .connect-offer bdi,
   .path,
   .beside span {
     overflow: hidden;
@@ -393,6 +412,21 @@
   #iphone {
     font-size: var(--font-size-16);
     font-weight: var(--font-weight-semibold);
+  }
+
+  .connect-offer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 100%;
+    padding: var(--space-4) var(--space-6);
+
+    bdi {
+      color: var(--color-text-secondary);
+    }
+  }
+
+  ol + .connect-offer {
+    margin-block-start: var(--space-12);
   }
 
   li {
@@ -498,6 +532,7 @@
   .photo,
   .folder-tile,
   .copy,
+  .connect-offer,
   .beside button {
     transition: scale var(--transition-duration-150) var(--transition-timing-function);
   }
@@ -505,6 +540,7 @@
   .photo:has(.open:active),
   .folder-tile:active,
   .copy:active,
+  .connect-offer:active,
   .beside button:active {
     scale: var(--scale-pressed);
   }
@@ -647,6 +683,19 @@
     margin-inline-end: auto;
   }
 
+  .connect-offer,
+  .beside button {
+    border: 1px solid var(--color-border-input);
+    border-radius: calc(var(--radius) * 0.8);
+    color: var(--color-text-primary);
+    font-size: var(--font-size-12);
+    font-weight: var(--font-weight-medium);
+
+    &:hover {
+      background: var(--color-bg-control);
+    }
+  }
+
   .beside {
     column-gap: var(--space-8);
     min-width: 0;
@@ -657,15 +706,6 @@
       flex: none;
       height: var(--space-24);
       padding-inline: var(--space-8);
-      border: 1px solid var(--color-border-input);
-      border-radius: calc(var(--radius) * 0.8);
-      color: var(--color-text-primary);
-      font-size: var(--font-size-12);
-      font-weight: var(--font-weight-medium);
-
-      &:hover {
-        background: var(--color-bg-control);
-      }
     }
 
     .remove {

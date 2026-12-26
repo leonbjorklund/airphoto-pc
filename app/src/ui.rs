@@ -34,6 +34,7 @@ pub struct View {
     /// USB pairing step (1–3), including re-pairing after trust loss.
     pub step: Option<u8>,
     pub iphone: Option<String>,
+    pub offer: Option<Offer>,
     pub via: Option<Via>,
     pub status: String,
     pub activity: Option<String>,
@@ -48,6 +49,14 @@ pub struct View {
     pub clipboard: bool,
     pub notifications: bool,
     pub copy_existing: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct Offer {
+    pub name: String,
+    pub token: String,
+    pub via: Via,
+    pub connecting: bool,
 }
 
 #[derive(Clone, Default, serde::Serialize)]
@@ -85,6 +94,8 @@ pub enum Setting {
 }
 
 pub enum Command {
+    Rediscover,
+    Connect(String),
     Set(Setting, bool),
     ChangeFolder {
         to: PathBuf,
@@ -113,6 +124,8 @@ impl Shared {
     pub fn request_discovery(&self) {
         if let Some(sender) = &*self.poke.lock().unwrap() {
             let _ = sender.send(());
+        } else {
+            let _ = self.commands.send(Command::Rediscover);
         }
     }
 
@@ -148,6 +161,7 @@ pub fn register(builder: Builder<Wry>) -> Builder<Wry> {
     builder
         .invoke_handler(tauri::generate_handler![
             get_view,
+            connect_iphone,
             forget_iphone,
             choose_folder,
             open_folder,
@@ -323,6 +337,11 @@ async fn get_view(app: AppHandle) -> View {
     let shared = app.state::<Shared>();
     shared.request_discovery();
     shared.view.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn connect_iphone(app: AppHandle, token: String) {
+    let _ = app.state::<Shared>().commands.send(Command::Connect(token));
 }
 
 #[tauri::command]

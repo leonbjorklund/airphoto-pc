@@ -9,6 +9,7 @@ mod log;
 mod shell;
 mod store;
 mod sync;
+mod trusted;
 mod ui;
 mod update;
 
@@ -59,6 +60,7 @@ fn main() {
                 log,
                 UsbmuxdAddr::default(),
                 Arc::new(discovery::browse),
+                Arc::new(trusted::windows_devices),
             );
             ui::add_tray(app.handle())?;
             let shared = app.state::<ui::Shared>();

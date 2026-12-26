@@ -29,6 +29,9 @@ pub struct Device {
     pub name: String,
     pub cutoff: i64,
     pub trust_lost: bool,
+    /// Only the fingerprint is saved for a pairing owned by Windows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_pairing: Option<String>,
 }
 
 fn pictures_dir() -> PathBuf {
@@ -72,15 +75,25 @@ pub fn save_device(data_dir: &Path, d: &Device) -> io::Result<()> {
     write_json(&data_dir.join("device.json"), d)
 }
 
-/// While `device.json` exists, startup requires `pairing.plist`.
+/// Remove the local selection before removing any app-owned credentials.
 pub fn forget(data_dir: &Path) -> io::Result<()> {
-    for name in ["library.json", "device.json", "pairing.plist"] {
-        if_present(fs::remove_file(data_dir.join(name)))?;
-    }
+    remove_saved(data_dir, "library.json")?;
+    remove_saved(data_dir, "device.json")?;
+    remove_pairing(data_dir)?;
     let mut settings = load_settings(data_dir)?;
     if settings.moving_from.take().is_some() {
         save_settings(data_dir, &settings)?;
     }
+    Ok(())
+}
+
+pub fn remove_pairing(data_dir: &Path) -> io::Result<()> {
+    remove_saved(data_dir, "pairing.plist")
+}
+
+fn remove_saved(data_dir: &Path, name: &str) -> io::Result<()> {
+    if_present(fs::remove_file(data_dir.join(format!("{name}.new"))))?;
+    if_present(fs::remove_file(data_dir.join(name)))?;
     Ok(())
 }
 
@@ -187,12 +200,18 @@ mod tests {
     fn forget_clears_orphaned_pairing_and_history() {
         let dir = std::env::temp_dir().join(format!("wps-store-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
-        for name in ["pairing.plist", "library.json"] {
+        for name in [
+            "pairing.plist",
+            "library.json",
+            "pairing.plist.new",
+            "device.json.new",
+            "library.json.new",
+        ] {
             fs::write(dir.join(name), b"orphaned").unwrap();
         }
         forget(&dir).unwrap();
-        assert!(load_pairing(&dir).unwrap().is_none());
-        assert!(!dir.join("library.json").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(dir.join("settings.json").is_file());
         fs::remove_dir_all(dir).unwrap();
     }
 

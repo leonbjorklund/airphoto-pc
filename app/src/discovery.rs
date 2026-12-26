@@ -37,16 +37,15 @@ pub enum Seen {
     Announced(String),
     Resolved {
         instance: String,
-        addresses: Vec<Address>,
+        advert: Advertisement,
         fresh: bool,
     },
     /// The instance said goodbye.
     Left(String),
 }
 
-/// The argument is the paired HostID.
 pub type Browser =
-    Arc<dyn Fn(&str) -> io::Result<(Browse, mpsc::UnboundedReceiver<Seen>)> + Send + Sync>;
+    Arc<dyn Fn() -> io::Result<(Browse, mpsc::UnboundedReceiver<Seen>)> + Send + Sync>;
 
 pub struct Browse(pub(crate) JoinHandle<()>);
 
@@ -56,23 +55,22 @@ impl Drop for Browse {
     }
 }
 
-pub fn browse(host_id: &str) -> io::Result<(Browse, mpsc::UnboundedReceiver<Seen>)> {
+pub fn browse() -> io::Result<(Browse, mpsc::UnboundedReceiver<Seen>)> {
     let (events, results) = mpsc::unbounded_channel();
     let browse = Query::start(SERVICE, &events)?;
     let (seen, receiver) = mpsc::unbounded_channel();
-    let host_id = host_id.to_owned();
     let task = tokio::spawn(async move {
         let _browse = browse;
-        resolve_instances(&host_id, results, seen, |name| Query::start(name, &events)).await;
+        resolve_instances(results, seen, |name| Query::start(name, &events)).await;
     });
     Ok((Browse(task), receiver))
 }
 
-#[derive(Default)]
-struct Advertisement {
-    addresses: Vec<Address>,
-    identifier: Option<String>,
-    tags: Vec<String>,
+#[derive(Clone, Debug, Default)]
+pub struct Advertisement {
+    pub addresses: Vec<Address>,
+    pub identifier: Option<String>,
+    pub tags: Vec<String>,
 }
 
 impl Advertisement {
@@ -114,13 +112,11 @@ impl Advertisement {
         service
     }
 
-    fn matches(&self, host_id: &str) -> bool {
-        // Older iPhones omit the tags. The USB-paired certificate authenticates every connection.
-        self.tags.is_empty()
-            || self.identifier.as_ref().is_some_and(|identifier| {
-                let tags: Vec<_> = self.tags.iter().map(String::as_bytes).collect();
-                idevice::mdns::txt_record_matches(host_id.as_bytes(), identifier.as_bytes(), &tags)
-            })
+    pub fn matches(&self, host_id: &str) -> bool {
+        self.identifier.as_ref().is_some_and(|identifier| {
+            let tags: Vec<_> = self.tags.iter().map(String::as_bytes).collect();
+            idevice::mdns::txt_record_matches(host_id.as_bytes(), identifier.as_bytes(), &tags)
+        })
     }
 }
 
@@ -135,7 +131,6 @@ enum Event {
 static LARGEST_TTL: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
 
 async fn resolve_instances(
-    host_id: &str,
     mut results: mpsc::UnboundedReceiver<(usize, Event)>,
     seen: mpsc::UnboundedSender<Seen>,
     mut start: impl FnMut(&str) -> io::Result<Query>,
@@ -176,12 +171,12 @@ async fn resolve_instances(
                 let (Some((query, live)), Some(advert)) = (pending.remove(&id), advert) else {
                     continue;
                 };
-                if !advert.matches(host_id) || advert.addresses.is_empty() {
+                if advert.addresses.is_empty() {
                     continue;
                 }
                 let _ = seen.send(Seen::Resolved {
                     instance: query.name.clone(),
-                    addresses: advert.addresses,
+                    advert,
                     fresh: live.is_some(),
                 });
             }
@@ -474,7 +469,7 @@ mod tests {
             }
             Ok(query)
         };
-        tokio::spawn(resolve_instances("host", results, seen, start));
+        tokio::spawn(resolve_instances(results, seen, start));
         let instance = format!("{}.{SERVICE}", uuid::Uuid::new_v4());
         let answer = move |ttl| {
             let _ = events.send((0, Event::Instance(instance.clone(), ttl)));
@@ -491,11 +486,8 @@ mod tests {
 
     async fn next_answer_is_fresh(adverts: &mut mpsc::UnboundedReceiver<Seen>) -> bool {
         loop {
-            if let Seen::Resolved {
-                addresses, fresh, ..
-            } = next(adverts).await
-            {
-                assert_eq!(addresses, [PHONE]);
+            if let Seen::Resolved { advert, fresh, .. } = next(adverts).await {
+                assert_eq!(advert.addresses, [PHONE]);
                 return fresh;
             }
         }
